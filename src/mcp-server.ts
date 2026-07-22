@@ -116,8 +116,23 @@ const TOOLS: ToolDefinition[] = [
 const DEFAULT_LIST_LIMIT = 20;
 const MAX_LIST_LIMIT = 50;
 const MAX_NOTE_LENGTH = 10_000;
+const MAX_QUERY_LENGTH = 1_000;
+
+// /mcpはBearer/OAuthトークン認証のみ(Cookieを使わない)ため、任意オリジンのブラウザ系MCP
+// クライアントからのfetchを許可しても資格情報が漏れる経路がない。プリフライトとCORSヘッダを
+// 付けてブラウザ経由でも使えるようにする(レビュー指摘)。
+const MCP_CORS_HEADERS: Record<string, string> = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "POST, OPTIONS",
+  "access-control-allow-headers": "authorization, content-type",
+  "access-control-max-age": "86400",
+};
 
 export async function handleMcpRequest(request: Request, env: Env): Promise<Response> {
+  if (request.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: MCP_CORS_HEADERS });
+  }
+
   // Bearer共有シークレット(isMcpTokenValid)と、OAuthアクセストークン(oauth.ts)の両方を
   // 受け付ける。claude.aiカスタムコネクタはOAuth経由でのみ接続できる。
   const authorized = (await isMcpTokenValid(env, request)) || (await isOAuthAccessTokenValid(env, request));
@@ -126,7 +141,7 @@ export async function handleMcpRequest(request: Request, env: Env): Promise<Resp
   }
 
   if (request.method !== "POST") {
-    return new Response("Method Not Allowed", { status: 405, headers: { allow: "POST" } });
+    return new Response("Method Not Allowed", { status: 405, headers: { allow: "POST", ...MCP_CORS_HEADERS } });
   }
 
   let rawBody: unknown;
@@ -153,12 +168,12 @@ export async function handleMcpRequest(request: Request, env: Env): Promise<Resp
     const result = await dispatch(message.method, message.params, env);
     if (isNotification) {
       // JSON-RPCの通知(idなし)にはレスポンスボディを返さない(202 Accepted)。
-      return new Response(null, { status: 202 });
+      return new Response(null, { status: 202, headers: MCP_CORS_HEADERS });
     }
     return jsonRpcSuccessResponse(id, result);
   } catch (error) {
     if (isNotification) {
-      return new Response(null, { status: 202 });
+      return new Response(null, { status: 202, headers: MCP_CORS_HEADERS });
     }
     if (error instanceof McpProtocolError) {
       return jsonRpcErrorResponse(id, error.code, error.message, 200);
@@ -171,6 +186,9 @@ export async function handleMcpRequest(request: Request, env: Env): Promise<Resp
 async function dispatch(method: string, params: unknown, env: Env): Promise<unknown> {
   switch (method) {
     case "initialize":
+      // このサーバーはprotocolVersionを1つ(PROTOCOL_VERSION)だけサポートし、常にそれを返す。
+      // MCP仕様上、クライアントは応答のバージョンが非対応なら切断する。複数版を跨ぐ
+      // ネゴシエーションが必要になったらここでparams.protocolVersionを見て分岐する。
       return {
         protocolVersion: PROTOCOL_VERSION,
         capabilities: { tools: {} },
@@ -193,10 +211,16 @@ async function callTool(params: unknown, env: Env): Promise<ToolCallResult> {
     throw new McpProtocolError(JSON_RPC_INVALID_PARAMS, "`params` must be an object");
   }
   const name = (params as { name?: unknown }).name;
-  const args = ((params as { arguments?: unknown }).arguments ?? {}) as Record<string, unknown>;
   if (typeof name !== "string") {
     throw new McpProtocolError(JSON_RPC_INVALID_PARAMS, "`params.name` must be a string");
   }
+  // `arguments`は省略(undefined/null)なら空オブジェクト、渡すならプレーンオブジェクトのみ許可する。
+  // 文字列・数値・配列を渡された場合はここで弾く(後段のハンドラで曖昧な挙動になるのを防ぐ、レビュー指摘)。
+  const rawArgs = (params as { arguments?: unknown }).arguments;
+  if (rawArgs !== undefined && rawArgs !== null && (typeof rawArgs !== "object" || Array.isArray(rawArgs))) {
+    throw new McpProtocolError(JSON_RPC_INVALID_PARAMS, "`params.arguments` must be an object");
+  }
+  const args = (rawArgs ?? {}) as Record<string, unknown>;
 
   switch (name) {
     case "create_note":
@@ -240,7 +264,11 @@ async function toolCreateNote(env: Env, args: Record<string, unknown>): Promise<
   const result = await env.DB.prepare("INSERT INTO notes (text) VALUES (?) RETURNING id")
     .bind(text.trim())
     .first<{ id: number }>();
-  return jsonContent({ ok: true, id: result?.id });
+  if (!result) {
+    // RETURNINGが行を返さない(想定外)なら、ok:trueだけ返してidを黙って落とさず失敗として扱う。
+    return errorContent("failed to create note");
+  }
+  return jsonContent({ ok: true, id: result.id });
 }
 
 async function toolListNotes(env: Env, args: Record<string, unknown>): Promise<ToolCallResult> {
@@ -269,6 +297,9 @@ async function toolSearchNotes(env: Env, args: Record<string, unknown>): Promise
   const query = args.query;
   if (typeof query !== "string" || query.trim().length === 0) {
     return errorContent("`query` must be a non-empty string");
+  }
+  if (query.length > MAX_QUERY_LENGTH) {
+    return errorContent(`\`query\` must be at most ${MAX_QUERY_LENGTH} characters`);
   }
   const limit = clampLimit(args.limit);
   // LIKEのメタ文字(% _)をエスケープして「入力そのものの部分一致」に限定する。
@@ -299,7 +330,10 @@ function normalizeId(id: unknown): string | number | null {
 }
 
 function jsonRpcSuccessResponse(id: string | number | null, result: unknown): Response {
-  return Response.json({ jsonrpc: "2.0", id, result }, { headers: { "content-type": "application/json" } });
+  return Response.json(
+    { jsonrpc: "2.0", id, result },
+    { headers: { "content-type": "application/json", ...MCP_CORS_HEADERS } },
+  );
 }
 
 function jsonRpcErrorResponse(
@@ -311,7 +345,7 @@ function jsonRpcErrorResponse(
 ): Response {
   return Response.json(
     { jsonrpc: "2.0", id, error: { code, message } },
-    { status, headers: { "content-type": "application/json", ...extraHeaders } },
+    { status, headers: { "content-type": "application/json", ...MCP_CORS_HEADERS, ...extraHeaders } },
   );
 }
 

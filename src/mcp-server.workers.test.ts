@@ -83,6 +83,17 @@ describe("MCPプロトコル", () => {
     expect(response.error?.code).toBe(-32601);
   });
 
+  it("argumentsがオブジェクトでない(文字列)場合はInvalid params", async () => {
+    const response = await rpc("tools/call", { name: "list_notes", arguments: "not-an-object" });
+    expect(response.error?.code).toBe(-32602);
+  });
+
+  it("OPTIONSプリフライトは204でCORSヘッダを返す", async () => {
+    const res = await SELF.fetch(MCP_URL, { method: "OPTIONS" });
+    expect(res.status).toBe(204);
+    expect(res.headers.get("access-control-allow-origin")).toBe("*");
+  });
+
   it("id無しの通知は202で本文なし", async () => {
     const res = await SELF.fetch(MCP_URL, {
       method: "POST",
@@ -252,6 +263,29 @@ describe("OAuth 2.1フロー", () => {
     // 302ではなく同意画面の再表示(200)になる
     expect(res.status).toBe(200);
     expect(await res.text()).toContain("トークンが一致しません");
+  });
+
+  it("RFC7636の形式に合わないcode_verifierは拒否される", async () => {
+    const registerRes = await SELF.fetch("https://example.com/oauth/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ redirect_uris: ["https://client.example/callback"] }),
+    });
+    const { client_id } = (await registerRes.json()) as { client_id: string };
+    // 短すぎるcode_verifier(43文字未満)はトークン交換前に弾かれる
+    const res = await SELF.fetch("https://example.com/oauth/token", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code: "irrelevant",
+        redirect_uri: "https://client.example/callback",
+        client_id,
+        code_verifier: "too-short",
+      }).toString(),
+    });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error_description: string }).error_description).toContain("RFC7636");
   });
 
   it("未登録のredirect_uriへはリダイレクトしない(オープンリダイレクト対策)", async () => {

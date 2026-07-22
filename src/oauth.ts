@@ -27,6 +27,8 @@ const CLIENT_REGISTRATION_TTL_SECONDS = 60 * 60 * 24 * 90; // 90日
 // RFC7636のcode_challenge(S256)はSHA-256ダイジェストのbase64url表現なので、
 // パディングなしで必ず43文字(base64url文字[A-Za-z0-9_-]のみ)になる。
 const CODE_CHALLENGE_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+// RFC7636 §4.1: code_verifierは43〜128文字の[A-Za-z0-9-._~](unreserved)のみ。
+const CODE_VERIFIER_PATTERN = /^[A-Za-z0-9\-._~]{43,128}$/;
 
 interface RegisteredClient {
   clientId: string;
@@ -380,7 +382,16 @@ ${hidden("scope", params.get("scope"))}
 </body>
 </html>`;
 
-  return new Response(html, { status: 200, headers: { "content-type": "text/html; charset=utf-8" } });
+  // 同意画面はシークレット(MCP_API_TOKEN)を入力させるため、iframe埋め込みによる
+  // クリックジャッキングを禁止する(レビュー指摘)。
+  return new Response(html, {
+    status: 200,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "x-frame-options": "DENY",
+      "content-security-policy": "frame-ancestors 'none'",
+    },
+  });
 }
 
 const PAGE_STYLE = `
@@ -429,6 +440,10 @@ async function handleAuthorizationCodeGrant(request: Request, env: Env, form: UR
       400,
     );
   }
+  // RFC7636の形式に合わないverifierは、challengeと照合するまでもなく不正なので早期に弾く。
+  if (!CODE_VERIFIER_PATTERN.test(codeVerifier)) {
+    return oauthErrorResponse("invalid_grant", "code_verifier is not a valid RFC7636 value (43-128 unreserved chars)", 400);
+  }
 
   const key = `code:${code}`;
   const recordRaw = await env.MCP_OAUTH_KV!.get(key);
@@ -455,7 +470,9 @@ async function handleAuthorizationCodeGrant(request: Request, env: Env, form: UR
   if (resource !== undefined && resource !== canonicalResourceUrl(request)) {
     return oauthErrorResponse("invalid_target", "`resource` must be this MCP server's canonical URI (<origin>/mcp)", 400);
   }
-  if (record.resource !== undefined && resource !== undefined && record.resource !== resource) {
+  // 認可時にresourceが束縛されていたなら、トークン交換でも同じ値を必須にする(省略や別値を
+  // 許すと、認可時に絞ったaudienceをトークン交換で外せてしまう。レビュー指摘)。
+  if (record.resource !== undefined && resource !== record.resource) {
     return oauthErrorResponse("invalid_target", "resource does not match the authorization request", 400);
   }
 
@@ -482,6 +499,10 @@ async function handleRefreshTokenGrant(env: Env, form: URLSearchParams): Promise
     return oauthErrorResponse("invalid_grant", "client_id does not match the refresh token", 400);
   }
   // リフレッシュトークンはローテーションする(OAuth 2.1 §4.3.1、公開クライアント向け推奨)。
+  // 既知の限界(認可コードのワンタイム性と同じKV非アトミック問題): get/deleteが結果整合性の
+  // ため、極めて短い時間窓での同時refreshが両方通過し複数の有効トークンを発行しうる。真の
+  // ローテーション保証にはトークンファミリを追跡できるDurable Objects/D1トランザクションが要る。
+  // シングルユーザー・低頻度用途では許容し、stateless構成を優先している(READMEの設計メモ参照)。
   await env.MCP_OAUTH_KV!.delete(key);
 
   return await issueTokenResponse(env, record.clientId);
@@ -525,7 +546,15 @@ async function parseFormBody(request: Request): Promise<URLSearchParams> {
       const body = (await request.json()) as Record<string, unknown>;
       const params = new URLSearchParams();
       for (const [key, value] of Object.entries(body)) {
-        if (typeof value === "string") params.set(key, value);
+        if (typeof value === "string") {
+          params.set(key, value);
+        } else if (Array.isArray(value)) {
+          // 配列(例: {"resource": ["a","b"]})を黙って捨てると、getAll(...).length>1 による
+          // 重複検出やresource完全一致チェックをJSON経路だけすり抜けられてしまう
+          // (レビュー指摘)。各要素をappendして、後段の検証が正しく重複・不一致を弾けるようにする。
+          for (const item of value) params.append(key, typeof item === "string" ? item : String(item));
+        }
+        // それ以外(数値・オブジェクト等)はOAuthパラメータとして不正なので無視する。
       }
       return params;
     } catch {

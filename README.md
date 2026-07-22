@@ -6,7 +6,7 @@ Cloudflare Workers 上で動くリモート MCP サーバーの最小スター�
 
 ## 特徴
 
-- **依存が薄い** — `@modelcontextprotocol/sdk` も Agents SDK（Durable Objects 前提）も使わない。プロトコル処理は [src/mcp-server.ts](src/mcp-server.ts) の素の JSON-RPC ディスパッチのみ。セッション ID を発行しない stateless サーバーとして MCP 仕様（2025-06-18）に準拠
+- **依存が薄い** — `@modelcontextprotocol/sdk` も Agents SDK（Durable Objects 前提）も使わない。プロトコル処理は [src/mcp-server.ts](src/mcp-server.ts) の素の JSON-RPC ディスパッチのみ。セッション ID を発行しない stateless な Streamable HTTP JSON-RPC 実装（protocolVersion `2025-06-18` を返す。単一バージョンのみ対応で、複数版ネゴシエーションは未実装）
 - **2系統の認証**
   - Bearer 共有シークレット（`MCP_API_TOKEN`）— Claude Code 等ヘッダを設定できるクライアント向け。SHA-256 ハッシュ化＋定数時間比較でタイミング攻撃を避ける
   - **OAuth 2.1**（[src/oauth.ts](src/oauth.ts)）— claude.ai のカスタムコネクタ向け。claude.ai は任意ヘッダを設定できず、MCP 仕様の Authorization フロー（RFC9728/RFC8414/RFC7591 DCR/RFC7636 PKCE）を話せるサーバーにしか繋がらない。必要なのは KV だけで、Durable Objects 不要
@@ -49,9 +49,10 @@ OAuth を使わないなら KV バインディングごと削除してよい（�
 - **クエリパラメータでのトークン受け渡しはしない。** URL はシェル履歴・アクセスログ・Referer に残る。Bearer ヘッダのみ
 - **トークンは平文で保存しない。** OAuth のアクセス/リフレッシュトークンは SHA-256 ハッシュを KV キーにして保存し、KV の内容が漏れても原文を復元できない
 - **DCR は開放、認可はシークレットで防衛。** クライアント登録（RFC7591）は未認証で誰でもできるが、登録しただけでは何のデータにも触れない。実際の認可は同意画面での `MCP_API_TOKEN` 入力が必要。登録レコードには TTL を付け、bot の大量登録で KV が膨らみ続けるのを防ぐ
-- **redirect_uri は登録値との完全一致のみ**（オープンリダイレクト対策）。https 以外は localhost を除き登録段階で拒否、フラグメント付き URI も拒否（OAuth 2.1）
-- **PKCE（S256）必須、plain 不可。** `resource`（RFC8707）は指定されるなら自サーバーの正準 URI と完全一致を要求（confused deputy 対策）
-- **認可コードはワンタイム＋5分 TTL。** 既知の限界: Workers KV は get/delete がアトミックでないため、理論上ごく短い時間窓の同時リクエストが両方通過しうる。真の単一利用保証には Durable Objects が要るが、シングルユーザー用途では許容している（コード内コメント参照）
+- **redirect_uri は登録値との完全一致のみ**（オープンリダイレクト対策）。https 以外は `http://localhost` / `http://127.0.0.1`（ローカル開発用）を除き登録段階で拒否、フラグメント付き URI も拒否（OAuth 2.1）
+- **PKCE（S256）必須、plain 不可。** `code_verifier` は RFC7636 の形式（43〜128 文字の unreserved）を検証。`resource`（RFC8707）は指定されるなら自サーバーの正準 URI と完全一致を要求し、認可時に束縛された値はトークン交換でも同じ値を必須にする（confused deputy 対策）
+- **認可コード・リフレッシュトークンはワンタイム。** 既知の限界: Workers KV は get/delete がアトミックでないため、理論上ごく短い時間窓の同時リクエストが両方通過しうる。真の単一利用保証には Durable Objects が要るが、シングルユーザー用途では許容している（コード内コメント参照）
+- **同意画面はクリックジャッキング禁止**（`X-Frame-Options: DENY` / CSP `frame-ancestors 'none'`）。`/mcp` はトークン認証のみで Cookie を使わないため、ブラウザ系クライアント向けに CORS（`*`）と OPTIONS プリフライトを許可している
 - **ドメインエラーは JSON-RPC エラーではなく `isError` 付き正常応答で返す。** MCP クライアント（LLM）がエラーメッセージを読んで次の手を選べるようにするため
 
 ## 自分のツールに差し替える
