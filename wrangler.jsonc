@@ -1,0 +1,25 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "workers-mcp-starter",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-06-01",
+  "observability": { "enabled": true },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "workers-mcp-starter",
+      // `wrangler d1 create workers-mcp-starter` で発行されたIDに差し替える
+      "database_id": "00000000-0000-0000-0000-000000000000"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      // OAuth 2.1(claude.aiカスタムコネクタ対応)の状態保存用。Bearer認証だけで使うなら
+      // このバインディングごと削除してよい(OAuthエンドポイントは静かに404になる)。
+      // `wrangler kv namespace create MCP_OAUTH_KV` で発行されたIDに差し替える
+      "binding": "MCP_OAUTH_KV",
+      "id": "0000000000000000000000000000000000"
+    }
+  ]
+  // シークレット(MCP_API_TOKEN)はここに書かず `wrangler secret put MCP_API_TOKEN` で設定する
+}

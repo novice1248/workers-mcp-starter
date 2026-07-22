@@ -1,0 +1,2 @@
+# ローカル開発用。コピーして .dev.vars を作る(本番は wrangler secret put で設定)
+MCP_API_TOKEN=dev-only-token
